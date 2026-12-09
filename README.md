@@ -6,6 +6,12 @@ Obsidian Web Clipper helps you highlight and capture the web in your favorite br
 
 ## Get started
 
+### Install this fork in Chrome or Brave
+
+Download the `-chrome.zip` asset from [this fork’s Releases](https://github.com/koikahin/obsidian-clipper/releases). Unzip it, open `chrome://extensions` or `brave://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select the extracted folder containing `manifest.json`.
+
+### Install the official extension
+
 Install the extension by downloading it from the official directory for your browser:
 
 - **[Chrome Web Store](https://chromewebstore.google.com/detail/obsidian-web-clipper/cnjifjpddelmedmihgijeibhnjfabmlf)** for Chrome, Brave, Arc, Orion, and other Chromium-based browsers.
@@ -45,6 +51,8 @@ In no particular order:
 - [x] Translate UI into more languages — help is welcomed
 
 ## Developers
+
+GitHub Actions runs the tests and produces a Chromium ZIP on each push to `main`. Download development builds from the workflow run’s **Artifacts** section. To publish the ZIP under **Releases**, push a new tag starting with `fork-v`, such as `fork-v1.8.6-1`.
 
 To build the extension:
 
