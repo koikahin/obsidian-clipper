@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
-import { describe, test, expect, beforeAll, beforeEach } from 'vitest';
-import { renderTextHighlight, clearTextHighlights } from './highlighter-overlays';
+import { describe, test, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import {
+	renderTextHighlight,
+	clearTextHighlights,
+	openHighlightNoteEditor,
+	flushHighlightNoteEditor,
+	closeHighlightNoteEditor,
+} from './highlighter-overlays';
+import { applyHighlights, getHighlightNotes, getHighlightRecords, toggleHighlighterMenu, updateHighlights } from './highlighter';
 import { getElementXPath } from './dom-utils';
 
 // Capture ranges handed to the CSS Custom Highlight API (not implemented in
@@ -147,5 +154,152 @@ describe('renderTextHighlight', () => {
 			content: '<p>This sentence is not on the page.</p>',
 		});
 		expect(addedRanges).toHaveLength(0);
+	});
+});
+
+describe('highlight note editor', () => {
+	const point = { clientX: 40, clientY: 60 };
+	const selector = '.obsidian-highlight-note-editor';
+	let paragraph: HTMLParagraphElement;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		Object.defineProperty(Range.prototype, 'getClientRects', {
+			configurable: true,
+			value: () => [new DOMRect(30, 55, 50, 12)],
+		});
+		document.body.innerHTML = '<p>Quick brown fox.</p>';
+		paragraph = document.querySelector('p')!;
+	});
+
+	afterEach(() => {
+		closeHighlightNoteEditor();
+		if (document.body.classList.contains('obsidian-highlighter-active')) toggleHighlighterMenu(false);
+		updateHighlights([]);
+		applyHighlights();
+		delete (Range.prototype as Partial<Range>).getClientRects;
+		vi.useRealTimers();
+	});
+
+	function seedHighlight(notes: string[] = []) {
+		updateHighlights([{
+			id: 'note', type: 'text', xpath: getElementXPath(paragraph), content: 'Quick',
+			startOffset: 0, endOffset: 5, notes,
+		}]);
+		applyHighlights();
+	}
+
+	function getInput() {
+		return document.querySelector<HTMLTextAreaElement>(`${selector} textarea`)!;
+	}
+
+	function editNote(text: string) {
+		const input = getInput();
+		input.value = text;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		return input;
+	}
+
+	function click(target: HTMLElement) {
+		target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ...point }));
+	}
+
+	test('opens and focuses the editor on click without triggering the underlying page click', () => {
+		seedHighlight(['Saved note']);
+		const pageClick = vi.fn();
+		paragraph.addEventListener('click', pageClick);
+		click(paragraph);
+		expect(pageClick).not.toHaveBeenCalled();
+		expect(getInput().value).toBe('Saved note');
+		expect(document.activeElement).toBe(getInput());
+	});
+
+	test('debounces typing and flushes the latest edit on Escape without leaving highlighter mode', () => {
+		toggleHighlighterMenu(true);
+		seedHighlight();
+		openHighlightNoteEditor('note');
+		editNote('First line');
+		vi.advanceTimersByTime(2500);
+		const input = editNote('First line\nSecond line');
+		vi.advanceTimersByTime(2999);
+		expect(getHighlightNotes('note')).toEqual([]);
+		vi.advanceTimersByTime(1);
+		expect(getHighlightNotes('note')).toEqual(['First line\nSecond line']);
+		expect(document.activeElement).toBe(input);
+		editNote('Saved immediately');
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+		expect(getHighlightNotes('note')).toEqual(['Saved immediately']);
+		expect(getInput()).toBeNull();
+		expect(document.body.classList.contains('obsidian-highlighter-active')).toBe(true);
+	});
+
+	test('keeps untouched merged notes distinct, combining them only after an edit', () => {
+		seedHighlight(['First note\r\nWith a second line', 'Second note']);
+		openHighlightNoteEditor('note');
+		expect(getInput().value).toBe('First note\nWith a second line\n\nSecond note');
+		closeHighlightNoteEditor();
+		expect(getHighlightNotes('note')).toEqual(['First note\r\nWith a second line', 'Second note']);
+		openHighlightNoteEditor('note');
+		editNote(`${getInput().value}\nUpdated`);
+		flushHighlightNoteEditor();
+		expect(getHighlightNotes('note')).toEqual(['First note\nWith a second line\n\nSecond note\nUpdated']);
+	});
+
+	test('flushes pending text on pagehide and clears a note edited to whitespace', () => {
+		seedHighlight();
+		openHighlightNoteEditor('note');
+		editNote('Pending note');
+		window.dispatchEvent(new Event('pagehide'));
+		expect(getHighlightNotes('note')).toEqual(['Pending note']);
+		editNote(' \n ');
+		closeHighlightNoteEditor();
+		expect(getHighlightNotes('note')).toEqual([]);
+	});
+
+	test('creates a highlight and opens its editor before the click that ends text selection', () => {
+		toggleHighlighterMenu(true);
+		paragraph.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', ...point }));
+		const selection = window.getSelection()!;
+		const range = document.createRange();
+		range.setStart(paragraph.firstChild!, 0);
+		range.setEnd(paragraph.firstChild!, 5);
+		selection.removeAllRanges();
+		selection.addRange(range);
+		paragraph.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, ...point }));
+
+		expect(getHighlightRecords()).toHaveLength(1);
+		const editor = getInput();
+		expect(document.activeElement).toBe(editor);
+		const pageClick = vi.fn();
+		paragraph.addEventListener('click', pageClick);
+		click(paragraph);
+		expect(pageClick).not.toHaveBeenCalled();
+		expect(getInput()).toBe(editor);
+		expect(getHighlightRecords()).toHaveLength(1);
+	});
+
+	test('opens the editor for a touch selection reported by native selection handles', () => {
+		toggleHighlighterMenu(true);
+		paragraph.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', ...point }));
+		window.getSelection()!.setBaseAndExtent(paragraph.firstChild!, 0, paragraph.firstChild!, 5);
+		document.dispatchEvent(new Event('selectionchange'));
+		vi.advanceTimersByTime(300);
+		expect(getHighlightRecords()).toHaveLength(1);
+		expect(document.activeElement).toBe(getInput());
+	});
+
+	test('opens on block highlighting and removes the block from the editor', () => {
+		document.elementFromPoint ??= () => null;
+		toggleHighlighterMenu(true);
+		const figure = document.createElement('figure');
+		figure.appendChild(document.createElement('img'));
+		document.body.appendChild(figure);
+		figure.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', ...point }));
+		figure.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, ...point }));
+		expect(getHighlightRecords().map(record => record.type)).toEqual(['element']);
+		expect(document.activeElement).toBe(getInput());
+		document.querySelector<HTMLButtonElement>(`${selector} button`)!.click();
+		expect(getInput()).toBeNull();
+		expect(getHighlightRecords()).toEqual([]);
 	});
 });

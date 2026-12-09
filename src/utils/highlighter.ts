@@ -7,12 +7,14 @@ import {
 	handleTouchStart,
 	handleTouchMove,
 	syncHoverListener,
-	markHighlightJustCreated,
+	openHighlightNoteEditor,
+	closeHighlightNoteEditor,
 } from './highlighter-overlays';
 import { detectBrowser, addBrowserClassToHtml } from './browser-detection';
 import dayjs from 'dayjs';
 import { generalSettings, loadSettings } from './storage-utils';
 import { normalizeUrl } from './url-utils';
+import { isEditingText } from './editable-event';
 
 /**
  * Helper function to create SVG elements
@@ -89,6 +91,10 @@ export interface HighlighterAPI {
 	invalidateHighlightCache: typeof invalidateHighlightCache;
 	repositionHighlights: typeof repositionHighlights;
 	getHighlights: typeof getHighlights;
+	getHighlightRecords: typeof getHighlightRecords;
+	getHighlightNotes: typeof getHighlightNotes;
+	setHighlightNotes: typeof setHighlightNotes;
+	openHighlightNoteEditor: (id: string) => void;
 	setPageUrl: typeof setPageUrl;
 	setPageTitle: typeof setPageTitle;
 	updatePageDomainSettings: typeof updatePageDomainSettings;
@@ -151,7 +157,7 @@ function bumpHighlightsVersion() { highlightsVersion++; }
 let originalLinkClickHandlers: WeakMap<HTMLElement, (event: MouseEvent) => void> = new WeakMap();
 
 interface HistoryAction {
-	type: 'add' | 'remove';
+	type: 'add' | 'remove' | 'notes';
 	oldHighlights: AnyHighlightData[];
 	newHighlights: AnyHighlightData[];
 }
@@ -270,9 +276,11 @@ export function toggleHighlighterMenu(isActive: boolean) {
 		// convert it into a highlight immediately.
 		const selection = document.getSelection();
 		if (selection && !selection.isCollapsed) {
-			handleTextSelection(selection);
+			const id = handleTextSelection(selection);
+			if (id) openHighlightNoteEditor(id);
 		}
 	} else {
+		closeHighlightNoteEditor();
 		document.removeEventListener('mouseup', handleMouseUp);
 		document.removeEventListener('touchstart', handleTouchStart);
 		document.removeEventListener('touchmove', handleTouchMove);
@@ -551,60 +559,19 @@ function enableLinkClicks() {
 // by click — those go through selection → TextHighlightData instead.
 export function highlightElement(element: Element, notes?: string[]) {
 	if (!BLOCK_HIGHLIGHT_TAGS.has(element.tagName.toUpperCase())) return;
-	addHighlight({
+	return addHighlights([{
 		xpath: getElementXPath(element),
 		content: element.outerHTML,
 		type: 'element',
-		id: Date.now().toString(),
-	}, notes);
-	markHighlightJustCreated();
+		id: nextHighlightId(),
+	}], notes);
 }
 
-// Handle text selection for highlighting
 export function handleTextSelection(selection: Selection, notes?: string[]) {
 	if (selection.isCollapsed) return;
-	const range = selection.getRangeAt(0);
-	const newHighlightDatas = getHighlightRanges(range);
-
-	if (newHighlightDatas.length > 0) {
-		const oldGlobalHighlights = [...highlights]; // Save global state BEFORE this operation
-		let currentBatchHighlights = [...highlights]; // Start with global state for merging
-
-		const batchGroupId = newHighlightDatas.length > 1 ? newHighlightDatas[0].groupId : undefined;
-		let absorbedIntoGroupId: string | undefined;
-
-		for (const highlightData of newHighlightDatas) {
-			const beforeCount = currentBatchHighlights.length;
-			const newHighlightWithNotes = { ...highlightData, notes: notes || [] };
-			currentBatchHighlights = mergeOverlappingHighlights(currentBatchHighlights, newHighlightWithNotes);
-			// If the array didn't grow, a merge happened — the new piece was
-			// absorbed into an existing highlight whose groupId we should adopt
-			// for the rest of this batch, so the two selections become one group.
-			if (!absorbedIntoGroupId && batchGroupId && currentBatchHighlights.length === beforeCount) {
-				absorbedIntoGroupId = currentBatchHighlights.find(
-					h => h.groupId && h.groupId !== batchGroupId
-				)?.groupId;
-			}
-		}
-
-		// If the new batch merged into an existing group, unify: adopt the
-		// existing groupId for all remaining pieces that still carry the
-		// batch's original groupId, so the export treats them as one unit.
-		if (absorbedIntoGroupId && batchGroupId) {
-			for (const h of currentBatchHighlights) {
-				if (h.groupId === batchGroupId) h.groupId = absorbedIntoGroupId;
-			}
-		}
-
-		highlights = currentBatchHighlights;
-		bumpHighlightsVersion();
-		addToHistory('add', oldGlobalHighlights, highlights);
-		
-		sortHighlights();
-		commitHighlightChanges();
-		markHighlightJustCreated();
-	}
+	const newPieces = getHighlightRanges(selection.getRangeAt(0));
 	selection.removeAllRanges();
+	if (newPieces.length > 0) return addHighlights(newPieces, notes);
 }
 
 // Split a user selection into one highlight per block it crosses.
@@ -617,10 +584,6 @@ export function handleTextSelection(selection: Selection, notes?: string[]) {
 function getHighlightRanges(range: Range): AnyHighlightData[] {
 	const newHighlights: AnyHighlightData[] = [];
 	if (range.collapsed) return newHighlights;
-	// Assigned below if the selection produces more than one highlight. All
-	// pieces of a multi-block selection share this so they act as a single
-	// logical highlight for delete/clip/hover.
-	const groupId = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
 	// Pass 1: collect block-whitelist elements fully contained in the selection.
 	const blockElements: Element[] = [];
@@ -645,14 +608,12 @@ function getHighlightRanges(range: Range): AnyHighlightData[] {
 		blockElements.push(element);
 	}
 
-	const timestamp = Date.now().toString();
-	for (let i = 0; i < blockElements.length; i++) {
-		const element = blockElements[i];
+	for (const element of blockElements) {
 		newHighlights.push({
 			xpath: getElementXPath(element),
 			content: element.outerHTML,
 			type: 'element',
-			id: `${timestamp}_el_${i}`,
+			id: nextHighlightId(),
 		});
 	}
 
@@ -685,8 +646,7 @@ function getHighlightRanges(range: Range): AnyHighlightData[] {
 		return 0;
 	});
 
-	for (let i = 0; i < sortedBlocks.length; i++) {
-		const blockElement = sortedBlocks[i];
+	for (const blockElement of sortedBlocks) {
 		const blockRange = document.createRange();
 
 		let startContainer = range.startContainer;
@@ -730,7 +690,7 @@ function getHighlightRanges(range: Range): AnyHighlightData[] {
 				xpath: getElementXPath(blockElement),
 				content: htmlContent,
 				type: 'text',
-				id: `${timestamp}_tx_${i}`,
+				id: nextHighlightId(),
 				startOffset: textStartOffset,
 				endOffset: textEndOffset,
 				textQuote: createTextQuoteAnchor(blockElement, textStartOffset, textEndOffset),
@@ -740,11 +700,6 @@ function getHighlightRanges(range: Range): AnyHighlightData[] {
 		}
 	}
 
-	// Only stamp groupId when there's more than one piece; single-block
-	// selections stay plain so they don't acquire a group they don't need.
-	if (newHighlights.length > 1) {
-		for (const h of newHighlights) h.groupId = groupId;
-	}
 	return newHighlights;
 }
 
@@ -882,42 +837,96 @@ export function createTextQuoteAnchor(container: Element, startOffset: number, e
 	};
 }
 
-function addHighlight(highlight: AnyHighlightData, notes?: string[]) {
-	const oldHighlights = [...highlights];
-	const newHighlight = { ...highlight, notes: notes || [] };
-	const mergedHighlights = mergeOverlappingHighlights(highlights, newHighlight);
-	highlights = mergedHighlights;
-	bumpHighlightsVersion();
-	addToHistory('add', oldHighlights, mergedHighlights);
-	sortHighlights();
-	commitHighlightChanges();
+let lastHighlightId = 0;
+
+function nextHighlightId(): string {
+	lastHighlightId = Math.max(Date.now(), lastHighlightId + 1);
+	while (highlights.some(h => h.id === String(lastHighlightId))) lastHighlightId++;
+	return String(lastHighlightId);
 }
 
-export function sortHighlights() {
+function addHighlights(newPieces: AnyHighlightData[], notes: string[] = []): string {
+	const oldHighlights = highlights;
+	const working = [...oldHighlights];
+	const mergedPieces = new Set<AnyHighlightData>();
+	const absorbedPieces = new Set<AnyHighlightData>();
+	const absorbedGroups = new Set<string>();
+
+	for (const piece of newPieces) {
+		let merged = piece;
+		let overlap = working.findIndex(h => doHighlightsOverlap(h, merged) || areHighlightsAdjacent(h, merged));
+		while (overlap !== -1) {
+			const [existing] = working.splice(overlap, 1);
+			mergedPieces.delete(existing);
+			absorbedPieces.add(existing);
+			if (existing.groupId) absorbedGroups.add(existing.groupId);
+			merged = mergeHighlights(existing, merged);
+			// The merged range may now reach a highlight the new piece didn't touch.
+			overlap = working.findIndex(h => doHighlightsOverlap(h, merged) || areHighlightsAdjacent(h, merged));
+		}
+		working.push(merged);
+		mergedPieces.add(merged);
+	}
+
+	const isAbsorbedGroup = (h: AnyHighlightData) => h.groupId !== undefined && absorbedGroups.has(h.groupId);
+	sortHighlightRecords(working);
+	const logicalPieces = working.filter(h => mergedPieces.has(h) || isAbsorbedGroup(h));
+	const lastPiece = logicalPieces[logicalPieces.length - 1];
+	const logicalPieceSet = new Set(logicalPieces);
+	const allNotes = oldHighlights
+		.filter(h => absorbedPieces.has(h) || isAbsorbedGroup(h))
+		.flatMap(h => h.notes ?? [])
+		.concat(notes);
+	const groupId = oldHighlights.find(isAbsorbedGroup)?.groupId
+		?? (logicalPieces.length > 1 ? `grp_${newPieces[0].id}` : undefined);
+
+	const next = working.map(h => {
+		if (!logicalPieceSet.has(h)) return h;
+		const grouped = h.groupId === groupId ? h : { ...h, groupId };
+		return withHighlightNotes(grouped, h === lastPiece ? allNotes : []);
+	});
+	if (next.length !== oldHighlights.length || next.some((h, i) => h !== oldHighlights[i])) {
+		highlights = next;
+		bumpHighlightsVersion();
+		addToHistory('add', oldHighlights, next);
+		commitHighlightChanges();
+	}
+	return lastPiece.id;
+}
+
+function sortHighlightRecords(records: AnyHighlightData[]) {
 	// Precompute positions once. The previous implementation called
 	// getElementByXPath and getBoundingClientRect inside the comparator, which
 	// forced synchronous layout O(n log n) times per sort.
-	const positions = new Map<AnyHighlightData, { top: number; left: number; resolved: boolean }>();
-	for (const h of highlights) {
+	const positions = new Map<AnyHighlightData, { top: number; left: number; element: Element }>();
+	for (const h of records) {
 		const el = getElementByXPath(h.xpath);
 		if (el) {
 			const rect = el.getBoundingClientRect();
-			positions.set(h, { top: rect.top + window.scrollY, left: rect.left, resolved: true });
-		} else {
-			positions.set(h, { top: 0, left: 0, resolved: false });
+			positions.set(h, { top: rect.top + window.scrollY, left: rect.left, element: el });
 		}
 	}
-	highlights.sort((a, b) => {
-		const pa = positions.get(a)!;
-		const pb = positions.get(b)!;
-		if (!pa.resolved || !pb.resolved) return 0;
+	records.sort((a, b) => {
+		const pa = positions.get(a);
+		const pb = positions.get(b);
+		if (!pa || !pb) return 0;
 		const dy = pa.top - pb.top;
 		if (dy !== 0) return dy;
 		if (a.type === 'text' && b.type === 'text' && a.xpath === b.xpath) {
 			return a.startOffset - b.startOffset;
 		}
-		return pa.left - pb.left;
+		const dx = pa.left - pb.left;
+		if (dx !== 0) return dx;
+		const order = pa.element.compareDocumentPosition(pb.element);
+		if (order & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+		if (order & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+		return 0;
 	});
+}
+
+export function sortHighlights() {
+	highlights = [...highlights];
+	sortHighlightRecords(highlights);
 }
 
 function doHighlightsOverlap(highlight1: AnyHighlightData, highlight2: AnyHighlightData): boolean {
@@ -948,30 +957,6 @@ function areHighlightsAdjacent(highlight1: AnyHighlightData, highlight2: AnyHigh
 	return false;
 }
 
-function mergeOverlappingHighlights(existingHighlights: AnyHighlightData[], newHighlight: AnyHighlightData): AnyHighlightData[] {
-	let mergedHighlights: AnyHighlightData[] = [];
-	let merged = false;
-
-	for (const existing of existingHighlights) {
-		if (doHighlightsOverlap(existing, newHighlight) || areHighlightsAdjacent(existing, newHighlight)) {
-			if (!merged) {
-				mergedHighlights.push(mergeHighlights(existing, newHighlight));
-				merged = true;
-			} else {
-				mergedHighlights[mergedHighlights.length - 1] = mergeHighlights(mergedHighlights[mergedHighlights.length - 1], existing);
-			}
-		} else {
-			mergedHighlights.push(existing);
-		}
-	}
-
-	if (!merged) {
-		mergedHighlights.push(newHighlight);
-	}
-
-	return mergedHighlights;
-}
-
 function mergeHighlights(h1: AnyHighlightData, h2: AnyHighlightData): AnyHighlightData {
 	// Element + text on the same region: the element wins (covers the whole block).
 	if (h1.type === 'element' && h2.type === 'text') return h1;
@@ -984,21 +969,15 @@ function mergeHighlights(h1: AnyHighlightData, h2: AnyHighlightData): AnyHighlig
 		if (h1.type === 'text' && h2.type === 'text') {
 			const startOffset = Math.min(h1.startOffset, h2.startOffset);
 			const endOffset = Math.max(h1.endOffset, h2.endOffset);
+			if (startOffset === h1.startOffset && endOffset === h1.endOffset) return h1;
+			if (startOffset === h2.startOffset && endOffset === h2.endOffset) return h2;
 			const el = getElementByXPath(h1.xpath);
-			const notes = [...(h1.notes ?? []), ...(h2.notes ?? [])];
-			// Preserve groupId so a merged highlight keeps its multi-block
-			// delete/export association. Prefer whichever side already has one.
-			const groupId = h1.groupId ?? h2.groupId;
 			return {
-				xpath: h1.xpath,
-				content: el?.textContent?.slice(startOffset, endOffset) ?? '',
-				type: 'text',
-				id: Date.now().toString(),
+				...h1,
+				content: el?.textContent?.slice(startOffset, endOffset) ?? h1.content,
 				startOffset,
 				endOffset,
-				...(el ? { textQuote: createTextQuoteAnchor(el, startOffset, endOffset) } : {}),
-				...(notes.length > 0 ? { notes } : {}),
-				...(groupId ? { groupId } : {}),
+				textQuote: el ? createTextQuoteAnchor(el, startOffset, endOffset) : undefined,
 			};
 		}
 		return h1;
@@ -1015,17 +994,37 @@ function mergeHighlights(h1: AnyHighlightData, h2: AnyHighlightData): AnyHighlig
 	return h1;
 }
 
+let highlightSaveQueue: Promise<void> = Promise.resolve();
+const pendingHighlightSaves = new Map<string, number>();
+let storageSyncVersion = 0;
+
 export function saveHighlights() {
 	const rawUrl = getPageUrl();
 	const url = normalizeUrl(rawUrl);
-	if (highlights.length > 0) {
-		const title = pageTitle || document.title || undefined;
-		const data: StoredData = { highlights, url, title };
-		browser.storage.local.get('highlights').then((result: { highlights?: HighlightsStorage }) => {
-			const allHighlights: HighlightsStorage = result.highlights || {};
+	const title = pageTitle || document.title || undefined;
+	const data: StoredData = { highlights, url, title };
+	pendingHighlightSaves.set(url, (pendingHighlightSaves.get(url) ?? 0) + 1);
+
+	// Keep read-modify-write operations in order when the user edits again
+	// before the previous save has reached extension storage.
+	highlightSaveQueue = highlightSaveQueue.then(async () => {
+		const result = await browser.storage.local.get('highlights');
+		const allHighlights = (result.highlights || {}) as HighlightsStorage;
+		if (data.highlights.length) {
 			allHighlights[url] = data;
-			browser.storage.local.set({ highlights: allHighlights });
-		});
+		} else {
+			delete allHighlights[url];
+			if (rawUrl !== url) delete allHighlights[rawUrl];
+		}
+		await browser.storage.local.set({ highlights: allHighlights });
+	}).catch(error => {
+		console.error('Failed to save highlights:', error);
+	}).finally(() => {
+		const remaining = (pendingHighlightSaves.get(url) ?? 1) - 1;
+		if (remaining) pendingHighlightSaves.set(url, remaining);
+		else pendingHighlightSaves.delete(url);
+	});
+	if (data.highlights.length > 0) {
 		const ogSiteName = document.querySelector('meta[property="og:site_name"]')?.getAttribute('content');
 		if (ogSiteName) {
 			const hostname = new URL(rawUrl).hostname.replace(/^www\./, '');
@@ -1038,14 +1037,8 @@ export function saveHighlights() {
 				}
 			});
 		}
-	} else {
-		browser.storage.local.get('highlights').then((result: { highlights?: HighlightsStorage }) => {
-			const allHighlights: HighlightsStorage = result.highlights || {};
-			delete allHighlights[url];
-			if (rawUrl !== url) delete allHighlights[rawUrl];
-			browser.storage.local.set({ highlights: allHighlights });
-		});
 	}
+	return highlightSaveQueue;
 }
 
 export function invalidateHighlightCache() {
@@ -1091,6 +1084,51 @@ function commitHighlightChanges() {
 
 export function getHighlights(): string[] {
 	return highlights.map(h => h.content);
+}
+
+export function getHighlightRecords(): AnyHighlightData[] {
+	return [...highlights];
+}
+
+function getLogicalHighlightPieces(id: string): AnyHighlightData[] {
+	const piece = highlights.find(h => h.id === id);
+	if (!piece) return [];
+	return piece.groupId ? highlights.filter(h => h.groupId === piece.groupId) : [piece];
+}
+
+export function getHighlightNotes(id: string): string[] {
+	return getLogicalHighlightPieces(id).flatMap(h => h.notes ?? []);
+}
+
+function withHighlightNotes(piece: AnyHighlightData, notes: string[]): AnyHighlightData {
+	if (!notes.length) {
+		if (!piece.notes?.length) return piece;
+		const { notes: _, ...withoutNotes } = piece;
+		return withoutNotes;
+	}
+	if (piece.notes?.length === notes.length && piece.notes.every((note, i) => note === notes[i])) {
+		return piece;
+	}
+	return { ...piece, notes: [...notes] };
+}
+
+export function setHighlightNotes(id: string, notes: string[]): void {
+	const pieces = getLogicalHighlightPieces(id);
+	if (!pieces.length) return;
+	sortHighlightRecords(pieces);
+	const lastPiece = pieces[pieces.length - 1];
+	const pieceSet = new Set(pieces);
+	const next = highlights.map(h => pieceSet.has(h) ? withHighlightNotes(h, h === lastPiece ? notes : []) : h);
+	if (next.every((h, i) => h === highlights[i])) return;
+
+	const oldHighlights = highlights;
+	highlights = next;
+	const wasApplied = lastAppliedVersion === highlightsVersion;
+	bumpHighlightsVersion();
+	// Editing a note leaves its range and overlay unchanged.
+	if (wasApplied) lastAppliedVersion = highlightsVersion;
+	addToHistory('notes', oldHighlights, next);
+	saveHighlights();
 }
 
 // Group highlights that share a groupId (produced by a single multi-block
@@ -1169,8 +1207,7 @@ export function expandExportedEntries(
 				endOffset: 0,
 				content: part,
 				...(groupId ? { groupId } : {}),
-				// Notes merge across a group on export, so they go back on the first.
-				...(index === 0 && entry.notes?.length ? { notes: entry.notes } : {}),
+				...(index === parts.length - 1 && entry.notes?.length ? { notes: [...entry.notes] } : {}),
 			});
 		});
 	});
@@ -1213,14 +1250,26 @@ browser.storage.onChanged.addListener((changes, area) => {
 	const bridge = window.__obsidianHighlighter;
 	if (bridge && bridge.applyHighlights !== applyHighlights) return;
 	const url = normalizeUrl(getPageUrl());
+	const syncVersion = ++storageSyncVersion;
+	if (pendingHighlightSaves.has(url)) return;
 	const newAll = (changes.highlights.newValue || {}) as HighlightsStorage;
 	const newForUrl = newAll[url]?.highlights ?? [];
 	if (JSON.stringify(newForUrl) === JSON.stringify(highlights)) return;
-	highlights = newForUrl;
-	bumpHighlightsVersion();
-	invalidateHighlightCache();
-	applyHighlights();
-	updateHighlighterMenu();
+
+	// An event for an older local save can arrive after the save queue drains.
+	// Load the current stored value before replacing the active highlights.
+	const localVersion = highlightsVersion;
+	browser.storage.local.get('highlights').then(result => {
+		if (syncVersion !== storageSyncVersion || localVersion !== highlightsVersion
+			|| pendingHighlightSaves.has(url) || url !== normalizeUrl(getPageUrl())) return;
+		const all = (result.highlights || {}) as HighlightsStorage;
+		const current = all[url]?.highlights ?? [];
+		if (JSON.stringify(current) === JSON.stringify(highlights)) return;
+		highlights = current;
+		bumpHighlightsVersion();
+		applyHighlights();
+		updateHighlighterMenu();
+	}).catch(error => console.error('Failed to sync highlights:', error));
 });
 
 export async function loadHighlights() {
@@ -1303,20 +1352,15 @@ function migrateStoredHighlights(): boolean {
 
 export function clearHighlights() {
 	const url = normalizeUrl(getPageUrl());
-	const oldHighlights = [...highlights];
-	browser.storage.local.get('highlights').then((result: { highlights?: HighlightsStorage }) => {
-		const allHighlights: HighlightsStorage = result.highlights || {};
-		delete allHighlights[url];
-		browser.storage.local.set({ highlights: allHighlights }).then(() => {
-			highlights = [];
-			bumpHighlightsVersion();
-			removeExistingHighlights();
-			syncHoverListener();
-			console.log('Highlights cleared for:', url);
-			browser.runtime.sendMessage({ action: "highlightsCleared" });
-			updateHighlighterMenu();
-			addToHistory('remove', oldHighlights, []);
-		});
+	const oldHighlights = highlights;
+	highlights = [];
+	bumpHighlightsVersion();
+	applyHighlights();
+	updateHighlighterMenu();
+	if (oldHighlights.length) addToHistory('remove', oldHighlights, []);
+	void saveHighlights().then(() => {
+		console.log('Highlights cleared for:', url);
+		browser.runtime.sendMessage({ action: "highlightsCleared" });
 	});
 }
 
@@ -1328,9 +1372,10 @@ export function updateHighlighterMenu() {
 }
 
 function handleKeyDown(event: KeyboardEvent) {
+	if (event.defaultPrevented || event.isComposing || isEditingText(event)) return;
 	if (event.key === 'Escape' && document.body.classList.contains('obsidian-highlighter-active')) {
 		exitHighlighterMode();
-	} else if ((event.metaKey || event.ctrlKey) && event.key === 'z') {
+	} else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
 		event.preventDefault();
 		if (event.shiftKey) {
 			redo();
@@ -1351,7 +1396,7 @@ function exitHighlighterMode() {
 	}
 }
 
-function addToHistory(type: 'add' | 'remove', oldHighlights: AnyHighlightData[], newHighlights: AnyHighlightData[]) {
+function addToHistory(type: 'add' | 'remove' | 'notes', oldHighlights: AnyHighlightData[], newHighlights: AnyHighlightData[]) {
 	highlightHistory.push({ type, oldHighlights, newHighlights });
 	if (highlightHistory.length > MAX_HISTORY_LENGTH) {
 		highlightHistory.shift();

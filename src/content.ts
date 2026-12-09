@@ -1,6 +1,7 @@
+import { highlightSnapshot } from './utils/highlight-note-snapshot';
 import browser from './utils/browser-polyfill';
 import * as highlighter from './utils/highlighter';
-import { removeExistingHighlights } from './utils/highlighter-overlays';
+import { flushHighlightNoteEditor, openHighlightNoteEditor, removeExistingHighlights } from './utils/highlighter-overlays';
 import { loadSettings, generalSettings } from './utils/storage-utils';
 import { getDomain } from './utils/string-utils';
 import { extractContentBySelector as extractContentBySelectorShared } from './utils/shared';
@@ -93,7 +94,7 @@ declare global {
 		extractedContent: { [key: string]: string };
 		schemaOrgData: any;
 		fullHtml: string;
-		highlights: string[];
+		highlights: highlighter.AnyHighlightData[];
 		title: string;
 		description: string;
 		domain: string;
@@ -198,6 +199,12 @@ declare global {
 			return true;
 		}
 
+		if (request.action === 'flushHighlightNotes') {
+			flushHighlightNoteEditor();
+			sendResponse({ snapshot: highlightSnapshot(highlighter.getHighlightRecords()) });
+			return true;
+		}
+
 		if (request.action === "getPageContent") {
 			// Flatten shadow DOM before extraction (async, needs main world)
 			const flattenTimeout = new Promise<void>(resolve => setTimeout(resolve, 3000));
@@ -277,7 +284,7 @@ declare global {
 					extractedContent: extractedContent,
 					favicon: defuddled.favicon,
 					fullHtml: cleanedHtml,
-					highlights: highlighter.getHighlights(),
+					highlights: highlighter.getHighlightRecords(),
 					image: defuddled.image,
 					language: defuddled.language || '',
 					parseTime: defuddled.parseTime,
@@ -330,7 +337,9 @@ declare global {
 			highlighter.toggleHighlighterMenu(request.isActive);
 			const selection = window.getSelection();
 			if (selection && !selection.isCollapsed) {
-				highlighter.handleTextSelection(selection);
+				flushHighlightNoteEditor();
+				const id = highlighter.handleTextSelection(selection);
+				if (id) openHighlightNoteEditor(id);
 			}
 			updateHasHighlights();
 			sendResponse({ success: true });
@@ -372,7 +381,9 @@ declare global {
 				}
 
 				if (elementToHighlight) {
-					highlighter.highlightElement(elementToHighlight);
+					flushHighlightNoteEditor();
+					const id = highlighter.highlightElement(elementToHighlight);
+					if (id) openHighlightNoteEditor(id);
 				} else {
 					console.warn('Could not find element to highlight. Info:', request.targetElementInfo);
 				}
@@ -461,6 +472,10 @@ declare global {
 		invalidateHighlightCache: highlighter.invalidateHighlightCache,
 		repositionHighlights: highlighter.repositionHighlights,
 		getHighlights: highlighter.getHighlights,
+		getHighlightRecords: highlighter.getHighlightRecords,
+		getHighlightNotes: highlighter.getHighlightNotes,
+		setHighlightNotes: highlighter.setHighlightNotes,
+		openHighlightNoteEditor,
 		setPageUrl: highlighter.setPageUrl,
 		setPageTitle: highlighter.setPageTitle,
 		updatePageDomainSettings: highlighter.updatePageDomainSettings,

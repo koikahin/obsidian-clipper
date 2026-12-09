@@ -1,8 +1,9 @@
+import { closeHighlightNoteEditor, noteEditor, positionHighlightNoteEditor, showHighlightNoteEditor } from './highlight-note-editor';
+export { closeHighlightNoteEditor, flushHighlightNoteEditor } from './highlight-note-editor';
 import {
 	handleTextSelection,
 	highlightElement,
 	AnyHighlightData,
-	BLOCK_HIGHLIGHT_TAGS,
 	highlights,
 	isApplyingHighlights,
 	sortHighlights,
@@ -20,8 +21,9 @@ let touchStartX: number = 0;
 let touchStartY: number = 0;
 let isTouchMoved: boolean = false;
 
+const NOTE_EDITOR_SELECTOR = '.obsidian-highlight-note-editor';
 const IGNORED_BOUNDARY_SELECTOR =
-	'.obsidian-highlighter-menu, .obsidian-reader-settings, .transcript-segment > strong, .obsidian-highlight-delete, .obsidian-selection-action';
+	`.obsidian-highlighter-menu, .obsidian-reader-settings, .transcript-segment > strong, .obsidian-highlight-delete, .obsidian-selection-action, #obsidian-clipper-container, ${NOTE_EDITOR_SELECTOR}`;
 
 // --- Custom Highlight API (for type: 'text' highlights) ---
 //
@@ -54,7 +56,7 @@ let userHighlight: HighlightInstance | null = null;
 const textHighlightRanges = new Map<string, Range[]>();
 
 function getHighlightRegistry(): CSSHighlightsRegistry | null {
-	const registry = (CSS as unknown as { highlights?: CSSHighlightsRegistry }).highlights;
+	const registry = (globalThis.CSS as unknown as { highlights?: CSSHighlightsRegistry } | undefined)?.highlights;
 	return registry ?? null;
 }
 
@@ -118,9 +120,6 @@ type RenderableTextHighlight = {
 };
 
 export function renderTextHighlight(highlight: RenderableTextHighlight): void {
-	const hl = ensureUserHighlight();
-	if (!hl) return;
-
 	// Primary: resolve by stored XPath + character offsets.
 	let range = buildTextRangeFromXPath(highlight);
 
@@ -133,7 +132,7 @@ export function renderTextHighlight(highlight: RenderableTextHighlight): void {
 	}
 
 	if (!range) return;
-	hl.add(range);
+	ensureUserHighlight()?.add(range);
 	const existing = textHighlightRanges.get(highlight.id);
 	if (existing) existing.push(range);
 	else textHighlightRanges.set(highlight.id, [range]);
@@ -168,11 +167,11 @@ function buildTextRangeFromXPath(highlight: RenderableTextHighlight): Range | nu
 // When the exact text occurs more than once, the stored prefix/suffix context
 // picks the right occurrence. The match maps back to live DOM nodes, so a
 // highlight spanning inline elements (a link mid-sentence) still resolves.
-function buildTextRangeFromQuote(highlight: RenderableTextHighlight): Range | null {
+export function buildTextRangeFromQuote(highlight: RenderableTextHighlight, root?: Element): Range | null {
 	const exact = highlightExactText(highlight);
 	if (!exact) return null;
 
-	const index = getNormalizedTextIndex();
+	const index = root ? buildNormalizedTextIndex(root) : getNormalizedTextIndex();
 	// Collapse internal whitespace but keep the edge adjacent to the exact text:
 	// commonSuffixLength/commonPrefixLength compare from that boundary, so the
 	// space between the context and the highlighted text must be preserved.
@@ -200,7 +199,7 @@ function buildTextRangeFromQuote(highlight: RenderableTextHighlight): Range | nu
 	const end = domPositionForNormalizedOffset(index, bestStart + exact.length - 1);
 	if (!start || !end) return null;
 	try {
-		const range = document.createRange();
+		const range = start.node.ownerDocument.createRange();
 		range.setStart(start.node, start.offset);
 		range.setEnd(end.node, end.offset + 1); // end is the last matched char; range ends after it
 		return range.collapsed ? null : range;
@@ -377,6 +376,7 @@ function findOverlayAtPoint(x: number, y: number): HTMLElement | null {
 // TODO: O(N × rects) per call. For pages with 50+ highlights, consider
 // spatial indexing (e.g., a grid or interval tree) to reduce hit-test cost.
 function findTextHighlightAtPoint(x: number, y: number): string | null {
+	if (!userHighlight) return null;
 	// Expand rects vertically to cover inter-line gaps (line-height spacing
 	// between adjacent line rects). Without this, clicking between lines
 	// of the same highlight wouldn't register.
@@ -397,31 +397,52 @@ function findTextHighlightAtPoint(x: number, y: number): string | null {
 	return null;
 }
 
-// --- Floating remove button ---
-//
-// Shown on click/tap on any highlight, or on Alt+hover (desktop shortcut).
-// Positioned center-top above the highlight's bounding box.
+// --- Highlight actions ---
+
+export function openHighlightNoteEditor(id: string, point?: { x: number; y: number }): void {
+	if (!highlights.some(highlight => highlight.id === id)) return;
+	hideHighlightDeleteButton();
+	const removeButton = createHighlightRemoveButton(() => deleteHighlightById(id));
+	showHighlightNoteEditor(id, removeButton, point => getNoteAnchor(id, point), point);
+}
+
+function getNoteAnchor(id: string, point?: { x: number; y: number }): DOMRect | undefined {
+	const rects = (textHighlightRanges.get(id) ?? []).flatMap(range => Array.from(range.getClientRects()));
+	if (point) {
+		const { x, y } = point;
+		const atPoint = rects.find(rect => x >= rect.left && x <= rect.right && y >= rect.top - 4 && y <= rect.bottom + 4);
+		if (atPoint) return atPoint;
+	}
+	if (rects.length) return rects.find(rect => rect.bottom > 0 && rect.top < window.innerHeight) ?? rects[0];
+	const overlays = document.querySelectorAll<HTMLElement>('.obsidian-highlight-overlay');
+	return Array.from(overlays).find(overlay => overlay.dataset.highlightId === id)?.getBoundingClientRect();
+}
+
+// The Alt+hover shortcut remains a quick remove that never moves focus.
 
 let highlightDeleteButton: HTMLButtonElement | null = null;
 let currentDeleteTargetId: string | null = null;
-let deleteButtonShownViaAlt = false;
 
-function ensureHighlightDeleteButton(): HTMLButtonElement {
-	if (highlightDeleteButton) return highlightDeleteButton;
+function createHighlightRemoveButton(onRemove: () => void): HTMLButtonElement {
 	const btn = document.createElement('button');
 	btn.type = 'button';
-	btn.className = 'obsidian-highlight-delete';
 	btn.setAttribute('aria-label', getMessage('remove'));
 	setElementHTML(btn, `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg><span>${getMessage('remove')}</span>`);
-	btn.style.display = 'none';
 	btn.addEventListener('mousedown', e => e.stopPropagation());
 	btn.addEventListener('click', (e) => {
 		e.stopPropagation();
 		e.preventDefault();
-		if (currentDeleteTargetId) {
-			void deleteHighlightById(currentDeleteTargetId);
-		}
+		onRemove();
 	});
+	return btn;
+}
+
+function ensureHighlightDeleteButton(): HTMLButtonElement {
+	if (highlightDeleteButton?.isConnected) return highlightDeleteButton;
+	const btn = createHighlightRemoveButton(() => {
+		if (currentDeleteTargetId) deleteHighlightById(currentDeleteTargetId);
+	});
+	btn.className = 'obsidian-highlight-delete';
 	document.body.appendChild(btn);
 	highlightDeleteButton = btn;
 	return btn;
@@ -465,7 +486,8 @@ export function hideHighlightDeleteButton(): void {
 	currentDeleteTargetId = null;
 }
 
-async function deleteHighlightById(id: string): Promise<void> {
+function deleteHighlightById(id: string): void {
+	closeHighlightNoteEditor();
 	const target = highlights.find((h: AnyHighlightData) => h.id === id);
 	if (!target) return;
 	// If the highlight is part of a group (multi-block selection), remove the
@@ -494,59 +516,82 @@ function findBlockToHighlight(target: Element | null): Element | null {
 		?? target.closest('img') as Element | null;
 }
 
-// Show/hide the remove button on click/tap rather than hover, so it works
-// on mobile (no hover). Clicking highlighted text shows the button;
-// clicking elsewhere (or a different highlight) hides/repositions it.
-let lastHighlightCreatedAt = 0;
-export function markHighlightJustCreated(): void {
-	lastHighlightCreatedAt = Date.now();
+function getHighlightIdAtPoint(x: number, y: number): string | undefined {
+	return findTextHighlightAtPoint(x, y) ?? findOverlayAtPoint(x, y)?.dataset.highlightId;
 }
 
-function handleHighlightClick(event: MouseEvent) {
-	const target = event.target as Element | null;
+// A click can follow the mouseup that created a highlight. Consume that
+// click while leaving the next pointer gesture free to dismiss the editor.
+let creationClickPoint: { x: number; y: number } | undefined;
+let pointerStartedInEditor = false;
+let usingTouch = false;
+let touchingPage = false;
+let touchSelectionTimer: ReturnType<typeof setTimeout> | undefined;
 
-	// Clicking the remove button, selection button, or a link — let native behavior run.
-	if (target?.closest('.obsidian-highlight-delete, .obsidian-selection-action, a[href]')) return;
+function handleHighlightPointerDown(event: PointerEvent): void {
+	creationClickPoint = undefined;
+	usingTouch = event.pointerType === 'touch';
+	const target = event.target;
+	pointerStartedInEditor = target instanceof Node && !!noteEditor?.element.contains(target);
+	if (pointerStartedInEditor) return;
+	closeHighlightNoteEditor();
+}
 
-	// Don't show the remove button immediately after creating a highlight —
-	// the click that ends a drag-selection shouldn't also surface "Remove".
-	if (Date.now() - lastHighlightCreatedAt < 300) return;
+function handleHighlightClick(event: MouseEvent): void {
+	const target = event.target;
+	if (event.button !== 0 || !(target instanceof Element) || target.closest(IGNORED_BOUNDARY_SELECTOR)) return;
 
 	const { clientX, clientY } = event;
-
-	// Text highlight: hit-test stored Ranges.
-	const textId = findTextHighlightAtPoint(clientX, clientY);
-	if (textId) {
-		showHighlightDeleteButtonForText(textId);
+	const creationPoint = creationClickPoint;
+	creationClickPoint = undefined;
+	if (creationPoint && Math.abs(clientX - creationPoint.x) < 4 && Math.abs(clientY - creationPoint.y) < 4) {
+		event.preventDefault();
+		event.stopPropagation();
 		return;
 	}
 
-	// Element highlight overlay.
-	const overlay = findOverlayAtPoint(clientX, clientY);
-	if (overlay) {
-		showHighlightDeleteButtonForOverlay(overlay);
+	// A click activating a focused control can have no pointer coordinates.
+	const id = event.detail > 0 ? getHighlightIdAtPoint(clientX, clientY) : undefined;
+	if (id) {
+		event.preventDefault();
+		event.stopPropagation();
+		openHighlightNoteEditor(id, { x: clientX, y: clientY });
 		return;
 	}
 
+	closeHighlightNoteEditor();
 	hideHighlightDeleteButton();
+}
+
+function createHighlightFromSelection(selection: Selection, point?: { x: number; y: number }): string | undefined {
+	if (selection.isCollapsed || selection.rangeCount === 0) return;
+	const { anchorNode, focusNode } = selection;
+	const anchor = anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement;
+	const focus = focusNode instanceof Element ? focusNode : focusNode?.parentElement;
+	if (anchor?.closest(IGNORED_BOUNDARY_SELECTOR) || focus?.closest(IGNORED_BOUNDARY_SELECTOR)) return;
+	closeHighlightNoteEditor();
+	const id = handleTextSelection(selection);
+	if (id) openHighlightNoteEditor(id, point);
+	return id;
 }
 
 // Handle mouse up — create highlight from selection, or from block click.
 // Fires only while highlighter is active (attached via toggleHighlighterMenu).
 export function handleMouseUp(event: MouseEvent | TouchEvent) {
-	let target: Element;
-	if (event instanceof MouseEvent) {
-		target = event.target as Element;
-	} else {
-		if (isTouchMoved) {
-			isTouchMoved = false;
-			return;
-		}
-		const touch = event.changedTouches[0];
-		target = document.elementFromPoint(touch.clientX, touch.clientY) as Element;
-	}
+	const isMouse = event instanceof MouseEvent;
+	if (isMouse && event.button !== 0) return;
+	const wasTouchMove = !isMouse && isTouchMoved;
+	if (!isMouse) handleHighlightTouchEnd();
+	if (pointerStartedInEditor) return;
+
+	const pointer = isMouse ? event : event.changedTouches[0];
+	if (!pointer) return;
+	const point = { x: pointer.clientX, y: pointer.clientY };
+	const target = event.target;
+	if (target instanceof Element && target.closest(IGNORED_BOUNDARY_SELECTOR)) return;
 
 	const selection = window.getSelection();
+	let id: string | undefined;
 	if (selection && !selection.isCollapsed) {
 		// When the user drags past the left/right edge of the content area,
 		// browsers extend the selection vertically (up for left, down for
@@ -554,31 +599,39 @@ export function handleMouseUp(event: MouseEvent | TouchEvent) {
 		// whether mouseup landed outside the text column — if so, discard.
 		// NOTE: only works in reader mode (.obsidian-reader-content). On live
 		// pages the content container isn't known, so this guard is a no-op.
-		if (event instanceof MouseEvent) {
+		if (isMouse) {
 			const readerContent = document.querySelector('.obsidian-reader-content');
 			if (readerContent) {
 				const bounds = readerContent.getBoundingClientRect();
-				if (event.clientX < bounds.left || event.clientX > bounds.right) {
+				if (point.x < bounds.left || point.x > bounds.right) {
 					selection.removeAllRanges();
 					return;
 				}
 			}
 		}
-		handleTextSelection(selection);
-		return;
+		id = createHighlightFromSelection(selection, point);
+	} else if (!wasTouchMove && !getHighlightIdAtPoint(point.x, point.y)) {
+		// Block-level one-click highlight (figure, img, table, pre, picture).
+		const block = findBlockToHighlight(target instanceof Element ? target : null);
+		if (block) {
+			closeHighlightNoteEditor();
+			id = highlightElement(block);
+			if (id) openHighlightNoteEditor(id, point);
+		}
 	}
 
-	// Delete button / selection action button — let their own handlers run.
-	if (target.closest('.obsidian-highlight-delete, .obsidian-selection-action')) return;
-
-	// Block-level one-click highlight (figure, img, table, pre, picture).
-	const block = findBlockToHighlight(target);
-	if (block) highlightElement(block);
+	if (!id) return;
+	creationClickPoint = point;
+	if (!isMouse && event.cancelable) event.preventDefault();
 }
 
 // Add touch start handler
 export function handleTouchStart(event: TouchEvent) {
 	const touch = event.touches[0];
+	if (!touch) return;
+	usingTouch = true;
+	touchingPage = true;
+	clearTimeout(touchSelectionTimer);
 	touchStartX = touch.clientX;
 	touchStartY = touch.clientY;
 	isTouchMoved = false;
@@ -586,11 +639,32 @@ export function handleTouchStart(event: TouchEvent) {
 
 export function handleTouchMove(event: TouchEvent) {
 	const touch = event.touches[0];
+	if (!touch) return;
 	const moveThreshold = 10;
 	if (Math.abs(touch.clientX - touchStartX) > moveThreshold ||
 		Math.abs(touch.clientY - touchStartY) > moveThreshold) {
 		isTouchMoved = true;
 	}
+}
+
+function handleHighlightTouchEnd(): void {
+	touchingPage = false;
+	isTouchMoved = false;
+	scheduleTouchSelection();
+}
+
+function scheduleTouchSelection(): void {
+	clearTimeout(touchSelectionTimer);
+	if (!usingTouch || touchingPage || !document.body.classList.contains('obsidian-highlighter-active')) return;
+	const selection = window.getSelection();
+	if (!selection || selection.isCollapsed) return;
+	// Mobile selection handles can move the document selection without
+	// dispatching a mouseup or touchend to the page.
+	touchSelectionTimer = setTimeout(() => {
+		if (usingTouch && document.body.classList.contains('obsidian-highlighter-active')) {
+			createHighlightFromSelection(selection);
+		}
+	}, 300);
 }
 
 // Render one highlight. Text highlights go through the CSS Custom Highlight
@@ -615,9 +689,6 @@ export function planHighlightOverlayRects(target: Element | null, highlight: Any
 	overlay.style.top = `${rect.top + window.scrollY - 2}px`;
 	overlay.style.width = `${rect.width + 4}px`;
 	overlay.style.height = `${rect.height + 4}px`;
-	if (highlight.notes && highlight.notes.length > 0) {
-		overlay.setAttribute('data-notes', JSON.stringify(highlight.notes));
-	}
 	const atPoint = document.elementFromPoint(rect.left, rect.top);
 	if (atPoint && isDarkColor(getEffectiveBackgroundColor(atPoint as HTMLElement))) {
 		overlay.classList.add('obsidian-highlight-overlay-dark');
@@ -650,10 +721,17 @@ function updateHighlightOverlayPositions() {
 
 const throttledUpdateHighlights = throttle(() => {
 	if (!isApplyingHighlights) updateHighlightOverlayPositions();
+	positionHighlightNoteEditor();
 }, 100);
 
-window.addEventListener('resize', () => { throttledUpdateHighlights(); hideHighlightDeleteButton(); });
+window.addEventListener('resize', () => {
+	throttledUpdateHighlights();
+	positionHighlightNoteEditor();
+	hideHighlightDeleteButton();
+});
 window.addEventListener('scroll', throttledUpdateHighlights);
+window.visualViewport?.addEventListener('resize', positionHighlightNoteEditor);
+window.visualViewport?.addEventListener('scroll', positionHighlightNoteEditor);
 
 // Mutation observer re-positions element overlays when the page reflows.
 // Lazily connected — observing document.body on every page the extension
@@ -662,7 +740,7 @@ window.addEventListener('scroll', throttledUpdateHighlights);
 const observer = new MutationObserver((mutations) => {
 	if (isApplyingHighlights) return;
 	const shouldUpdate = mutations.some(m => {
-		if (!(m.target instanceof Element) || m.target.id.startsWith('obsidian-highlight')) return false;
+		if (!(m.target instanceof Element) || m.target.closest(NOTE_EDITOR_SELECTOR) || m.target.id.startsWith('obsidian-highlight')) return false;
 		return m.type === 'childList'
 			|| (m.type === 'attributes' && (m.attributeName === 'style' || m.attributeName === 'class'));
 	});
@@ -677,25 +755,25 @@ function handleHighlightHover(event: MouseEvent) {
 	if (hoverRafPending) return;
 	// Capture values synchronously — the event object is reused.
 	const { clientX, clientY, altKey } = event;
-	const target = event.target as Element | null;
+	const target = event.target;
 	hoverRafPending = true;
 	requestAnimationFrame(() => {
 		hoverRafPending = false;
-		const textId = findTextHighlightAtPoint(clientX, clientY);
-		const overlay = !textId ? findOverlayAtPoint(clientX, clientY) : null;
+		if (!listenersAttached) return;
+		const inEditor = target instanceof Element && !!target.closest(NOTE_EDITOR_SELECTOR);
+		const textId = inEditor ? null : findTextHighlightAtPoint(clientX, clientY);
+		const overlay = !textId && !inEditor ? findOverlayAtPoint(clientX, clientY) : null;
 		const onHighlight = !!textId || !!overlay;
 		const cursor = onHighlight ? 'pointer' : '';
 		if (cursor !== lastCursor) { document.body.style.cursor = cursor; lastCursor = cursor; }
 
-		const onButton = !!target?.closest('.obsidian-highlight-delete');
+		const onButton = target instanceof Element && !!target.closest('.obsidian-highlight-delete');
 
-		if (altKey && (onHighlight || onButton)) {
+		if (!noteEditor && altKey && (onHighlight || onButton)) {
 			if (textId) showHighlightDeleteButtonForText(textId);
 			else if (overlay) showHighlightDeleteButtonForOverlay(overlay);
-			deleteButtonShownViaAlt = true;
-		} else if (deleteButtonShownViaAlt) {
+		} else if (currentDeleteTargetId) {
 			hideHighlightDeleteButton();
-			deleteButtonShownViaAlt = false;
 		}
 	});
 }
@@ -712,13 +790,21 @@ export function syncHoverListener(): void {
 		// stopPropagation on <a> elements — otherwise clicking highlighted
 		// text inside or near a link never reaches a bubbling handler.
 		document.addEventListener('click', handleHighlightClick, true);
+		document.addEventListener('pointerdown', handleHighlightPointerDown, true);
 		document.addEventListener('mousemove', handleHighlightHover);
+		document.addEventListener('selectionchange', scheduleTouchSelection);
+		document.addEventListener('touchcancel', handleHighlightTouchEnd);
 		listenersAttached = true;
 	} else if (!needed && listenersAttached) {
 		document.removeEventListener('click', handleHighlightClick, true);
+		document.removeEventListener('pointerdown', handleHighlightPointerDown, true);
 		document.removeEventListener('mousemove', handleHighlightHover);
+		document.removeEventListener('selectionchange', scheduleTouchSelection);
+		document.removeEventListener('touchcancel', handleHighlightTouchEnd);
 		document.body.style.cursor = '';
+		lastCursor = '';
 		listenersAttached = false;
+		closeHighlightNoteEditor();
 		hideHighlightDeleteButton();
 	}
 	if (needed && !observerAttached) {
@@ -734,10 +820,13 @@ export function syncHoverListener(): void {
 		observer.disconnect();
 		observerAttached = false;
 	}
+	if (noteEditor && !highlights.some(highlight => highlight.id === noteEditor?.id)) closeHighlightNoteEditor();
+	positionHighlightNoteEditor();
 }
 
 // Remove all existing highlight overlays from the page
 export function removeExistingHighlights() {
+	if (!isApplyingHighlights) closeHighlightNoteEditor();
 	document.querySelectorAll('.obsidian-highlight-overlay').forEach(el => el.remove());
 	clearTextHighlights();
 	hideHighlightDeleteButton();

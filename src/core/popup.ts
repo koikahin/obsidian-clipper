@@ -1,4 +1,5 @@
 import dayjs from 'dayjs';
+import { highlightSnapshot } from '../utils/highlight-note-snapshot';
 import { Template, Property, PromptVariable } from '../types/types';
 import { incrementStat, addHistoryEntry, getClipHistory } from '../utils/storage-utils';
 import { generateFrontmatter, saveToObsidian } from '../utils/obsidian-note-creator';
@@ -235,18 +236,58 @@ async function initializeExtension(tabId: number) {
 	}
 }
 
-const debouncedHighlightRefresh = debounce(() => {
-	if (currentTabId !== undefined) {
+// Blur can save a note just before the user clicks Add to Obsidian, while
+// the storage-triggered preview refresh is still waiting on its debounce.
+let renderedHighlights = '[]';
+let highlightRefresh = Promise.resolve();
+
+function refreshHighlights(tabId: number, reloadSettings = false) {
+	highlightRefresh = highlightRefresh.then(async () => {
+		if (reloadSettings) {
+			try {
+				loadedSettings = await loadSettings();
+			} catch (error) {
+				console.error('Error reloading clip settings:', error);
+				return;
+			}
+		}
+		if (currentTabId !== tabId) return;
 		memoizedExtractPageContent.clear();
 		memoizedCompileTemplate.clear();
-		refreshFields(currentTabId, { checkTemplateTriggers: false, rebuildSkeleton: false });
-	}
+		await refreshFields(tabId, { checkTemplateTriggers: false, rebuildSkeleton: false });
+	});
+	return highlightRefresh;
+}
+
+const debouncedHighlightRefresh = debounce(() => {
+	if (currentTabId !== undefined) void refreshHighlights(currentTabId);
 }, 300);
 
+async function flushNotesBeforeClipping() {
+	const tabId = currentTabId;
+	if (tabId === undefined) return;
+	const response = await browser.runtime.sendMessage({
+		action: 'sendMessageToTab', tabId, message: { action: 'flushHighlightNotes' }
+	}) as { snapshot?: string } | undefined;
+	await highlightRefresh;
+	if (response?.snapshot !== undefined && response.snapshot !== renderedHighlights) {
+		await refreshHighlights(tabId);
+	}
+}
+
 function setupStorageListeners() {
-	browser.storage.local.onChanged.addListener((changes) => {
-		if (changes.highlights) {
+	browser.storage.onChanged.addListener((changes, area) => {
+		if (area === 'local' && changes.highlights) {
 			debouncedHighlightRefresh();
+		}
+		if (area === 'sync' && changes.highlighter_settings && currentTabId !== undefined) {
+			type ClipSettings = Partial<Pick<Settings, 'highlightBehavior' | 'highlighterEnabled'>>;
+			const previous = changes.highlighter_settings.oldValue as ClipSettings | undefined;
+			const current = changes.highlighter_settings.newValue as ClipSettings | undefined;
+			if (previous?.highlightBehavior !== current?.highlightBehavior ||
+				previous?.highlighterEnabled !== current?.highlighterEnabled) {
+				void refreshHighlights(currentTabId, true);
+			}
 		}
 	});
 }
@@ -472,15 +513,7 @@ function setupEventListeners(tabId: number) {
 	}
 
 	if (copyContentButton) {
-		copyContentButton.addEventListener('click', async () => {
-			const properties = getPropertiesFromDOM();
-
-			const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-			const frontmatter = await generateFrontmatter(properties);
-			const fileContent = frontmatter + noteContentField.value;
-			
-			await copyToClipboard(fileContent);
-		});
+		copyContentButton.addEventListener('click', copyContent);
 	}
 
 	if (saveDownloadsButton) {
@@ -739,6 +772,8 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 					initializedContent.currentVariables,
 					extractedData.schemaOrgData
 				);
+
+				renderedHighlights = highlightSnapshot(extractedData.highlights || []);
 
 				// Update variables panel if it's open
 				updateVariablesPanel(currentTemplate, currentVariables);
@@ -1251,6 +1286,7 @@ export async function copyToClipboard(content: string) {
 
 async function handleSaveToDownloads() {
 	try {
+		await flushNotesBeforeClipping();
 		const noteNameField = document.getElementById('note-name-field') as HTMLInputElement;
 		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
 		const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
@@ -1335,6 +1371,7 @@ async function handleClipObsidian(): Promise<void> {
 	}
 
 	try {
+		await flushNotesBeforeClipping();
 		// Handle interpreter if needed
 		if (generalSettings.interpreterEnabled && interpretBtn && collectPromptVariables(currentTemplate).length > 0) {
 			if (interpretBtn.classList.contains('processing')) {
@@ -1411,6 +1448,7 @@ function getActionIcon(actionType: string): string {
 }
 
 async function copyContent() {
+	await flushNotesBeforeClipping();
 	const properties = getPropertiesFromDOM();
 
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;

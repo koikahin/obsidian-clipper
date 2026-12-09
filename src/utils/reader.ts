@@ -8,7 +8,8 @@ import knapSyntax from 'knap/highlightjs';
 import { getDomain } from './string-utils';
 import type { HighlighterAPI } from './highlighter';
 import * as localHighlighter from './highlighter';
-import { removeExistingHighlights as localRemoveExistingHighlights } from './highlighter-overlays';
+import { isEditingText } from './editable-event';
+import { openHighlightNoteEditor, removeExistingHighlights as localRemoveExistingHighlights } from './highlighter-overlays';
 
 // Bridge: on a live page with reader mode (case 2), content.js already loaded
 // and owns the highlighter module. reader-script.js delegates to it via this
@@ -20,6 +21,7 @@ let _hl: HighlighterAPI;
 function hl(): HighlighterAPI {
 	return _hl ??= window.__obsidianHighlighter ?? {
 		...localHighlighter,
+		openHighlightNoteEditor,
 		removeExistingHighlights: localRemoveExistingHighlights,
 		ensureHighlighterCSS: () => Reader.ensureHighlighterCSS(document),
 	};
@@ -2414,8 +2416,9 @@ export class Reader {
 			// Create the highlight without entering highlighter mode — the
 			// user's intent is a single edit, not a session. handleTextSelection
 			// reads the live selection and clears it on return.
-			hl().handleTextSelection(sel);
+			const id = hl().handleTextSelection(sel);
 			hide();
+			if (id) hl().openHighlightNoteEditor(id);
 		});
 		doc.body.appendChild(btn);
 
@@ -2473,8 +2476,7 @@ export class Reader {
 			if (!this.isActive) return;
 			if (e.ctrlKey || e.metaKey || e.altKey) return;
 			if (e.key.toLowerCase() !== lowerKey) return;
-			const tag = (document.activeElement as HTMLElement)?.tagName;
-			if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+			if (isEditingText(e)) return;
 			handler();
 		});
 	}

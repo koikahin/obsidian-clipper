@@ -1,3 +1,4 @@
+import { isEditingText } from './editable-event';
 import { getMessage } from './i18n';
 
 // CJK-aware text boundary helpers
@@ -463,8 +464,7 @@ export function wireTranscript(
 	// Use capture phase so we intercept before YouTube's own keyboard
 	// handlers on the page — the original page scripts are still running
 	doc.addEventListener('keydown', (e: KeyboardEvent) => {
-		const tag = (e.target as HTMLElement).tagName;
-		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+		if (isEditingText(e)) return;
 
 		switch (e.code) {
 			case 'Space':
@@ -508,8 +508,7 @@ export function wireTranscript(
 	// YouTube handles Space on keyup — block that too
 	doc.addEventListener('keyup', (e: KeyboardEvent) => {
 		if (e.code === 'Space' && !videoEl) {
-			const tag = (e.target as HTMLElement).tagName;
-			if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+			if (isEditingText(e)) return;
 			e.preventDefault();
 			e.stopImmediatePropagation();
 		}

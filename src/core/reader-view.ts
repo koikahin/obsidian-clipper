@@ -1,3 +1,4 @@
+import { highlightSnapshot } from '../utils/highlight-note-snapshot';
 import browser from '../utils/browser-polyfill';
 import { Reader } from '../utils/reader';
 import { initializeI18n, getMessage } from '../utils/i18n';
@@ -5,7 +6,8 @@ import { ReaderSettings } from '../types/types';
 import { getFontCss } from '../utils/font-utils';
 import { getDomain } from '../utils/string-utils';
 import { extractContentBySelector as extractContentBySelectorShared } from '../utils/shared';
-import { setPageUrl, setPageTitle, updatePageDomainSettings, getHighlights, repositionHighlights } from '../utils/highlighter';
+import { setPageUrl, setPageTitle, updatePageDomainSettings, getHighlightRecords, repositionHighlights } from '../utils/highlighter';
+import { closeHighlightNoteEditor, flushHighlightNoteEditor } from '../utils/highlighter-overlays';
 import { throttle } from '../utils/throttle';
 import { loadSettings } from '../utils/storage-utils';
 import Defuddle from 'defuddle';
@@ -231,6 +233,7 @@ async function loadArticle(newUrl: string) {
 		const baseEl = document.querySelector('base');
 		if (baseEl) baseEl.href = newUrl;
 
+		closeHighlightNoteEditor();
 		setPageUrl(newUrl);
 		if (result.title) setPageTitle(result.title);
 		updatePageDomainSettings({ site: result.site, favicon: result.favicon });
@@ -393,8 +396,14 @@ async function setupReaderPageMessageHandler(articleUrl: string, defuddleResult:
 			return true;
 		}
 
+		if (message.action === 'flushHighlightNotes') {
+			flushHighlightNoteEditor();
+			sendResponse({ snapshot: highlightSnapshot(getHighlightRecords()) });
+			return true;
+		}
+
 		if (message.action === 'getPageContent') {
-			sendResponse({ ...cachedContent, highlights: getHighlights() });
+			sendResponse({ ...cachedContent, highlights: getHighlightRecords() });
 			return true;
 		}
 

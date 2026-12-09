@@ -71,7 +71,14 @@ export function getElementXPath(element: Node): string {
 }
 
 export function getElementByXPath(xpath: string): Element | null {
-	return document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue as Element | null;
+	// Readable highlight imports have no saved path and re-anchor by text.
+	if (!xpath) return null;
+	try {
+		const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+		return node instanceof Element ? node : null;
+	} catch {
+		return null;
+	}
 }
 
 export function isDarkColor(color: string): boolean {
@@ -86,18 +93,21 @@ export function isDarkColor(color: string): boolean {
 	return brightness < 128;
 }
 
-export function wrapElementWithMark(element: Element): void {
-	const mark = document.createElement('mark');
+export function wrapElementWithMark(element: Element): HTMLElement {
+	const mark = element.ownerDocument.createElement('mark');
 
 	while (element.firstChild) {
 		mark.appendChild(element.firstChild);
 	}
 	
 	element.appendChild(mark);
+	return mark;
 }
 
-export function wrapTextWithMark(element: Element, highlight: { startOffset: number; endOffset: number }): void {
-	const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+export function wrapTextWithMark(element: Element, highlight: { startOffset: number; endOffset: number }): HTMLElement | undefined {
+	if (highlight.startOffset < 0 || highlight.startOffset >= highlight.endOffset) return;
+	const doc = element.ownerDocument;
+	const walker = doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
 	let currentOffset = 0;
 	let startNode = null;
 	let endNode = null;
@@ -123,11 +133,19 @@ export function wrapTextWithMark(element: Element, highlight: { startOffset: num
 	}
 	
 	if (startNode && endNode) {
-		const range = document.createRange();
+		const range = doc.createRange();
 		range.setStart(startNode, startOffset);
 		range.setEnd(endNode, endOffset);
 		
-		const mark = document.createElement('mark');
-		range.surroundContents(mark);
+		return wrapRangeWithMark(range);
 	}
+}
+
+export function wrapRangeWithMark(range: Range): HTMLElement {
+	const doc = range.startContainer.ownerDocument!;
+	const mark = doc.createElement('mark');
+	// Extracting works even if the selection starts or ends inside a link or emphasis.
+	mark.appendChild(range.extractContents());
+	range.insertNode(mark);
+	return mark;
 }

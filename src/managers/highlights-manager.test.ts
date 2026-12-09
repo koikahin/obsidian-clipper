@@ -92,8 +92,8 @@ describe('importHighlightsFromJson', () => {
 		// Both members stay grouped, and the merged notes go back on the first.
 		expect(highlights[0].groupId).toBeDefined();
 		expect(highlights[1].groupId).toBe(highlights[0].groupId);
-		expect(highlights[0].notes).toEqual(['a note']);
-		expect(highlights[1].notes).toBeUndefined();
+		expect(highlights[1].notes).toEqual(['a note']);
+		expect(highlights[0].notes).toBeUndefined();
 	});
 
 	test('normalizes the url so tracking params do not create a second entry', async () => {

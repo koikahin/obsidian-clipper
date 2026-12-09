@@ -2,6 +2,9 @@
 	"activity": {
 		"message": "Activity"
 	},
+	"addHighlightNote": {
+		"message": "Add a note…"
+	},
 	"addModel": {
 		"message": "+ Add model"
 	},
@@ -363,6 +366,9 @@
 	"highlightInline": {
 		"message": "Highlight the page content"
 	},
+	"highlightNote": {
+		"message": "Highlight note"
+	},
 	"highlightPage": {
 		"message": "Highlight page"
 	},
@@ -371,6 +377,9 @@
 	},
 	"highlighter": {
 		"message": "Highlighter"
+	},
+	"highlightsAndNotesOnly": {
+		"message": "Highlights and notes only"
 	},
 	"highlighterOn": {
 		"message": "Highlighter"
